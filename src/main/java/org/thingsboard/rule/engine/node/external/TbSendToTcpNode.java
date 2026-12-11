@@ -1,11 +1,11 @@
 /**
- * Copyright © 2018-2025 The Thingsboard Authors
+ * Copyright 2018 ThingsBoard, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -21,15 +21,26 @@ import org.thingsboard.rule.engine.api.TbNode;
 import org.thingsboard.rule.engine.api.TbNodeConfiguration;
 import org.thingsboard.rule.engine.api.TbNodeException;
 import org.thingsboard.rule.engine.api.util.TbNodeUtils;
+import org.thingsboard.server.common.data.AttributeScope;
+import org.thingsboard.server.common.data.kv.AttributeKvEntry;
+import org.thingsboard.server.common.data.kv.AttributesSaveResult;
+import org.thingsboard.server.common.data.kv.BaseAttributeKvEntry;
+import org.thingsboard.server.common.data.kv.LongDataEntry;
 import org.thingsboard.server.common.data.plugin.ComponentType;
 import org.thingsboard.server.common.msg.TbMsg;
 import org.thingsboard.server.common.msg.TbMsgDataType;
 import org.thingsboard.server.common.msg.TbMsgMetaData;
 
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.util.concurrent.FutureCallback;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -50,6 +61,12 @@ import lombok.extern.slf4j.Slf4j;
  *       via {@code cmdIdKey}; included in both success and failure metadata.</li>
  *   <li><strong>Timing metadata on success</strong> — {@code tcpConnectMs},
  *       {@code tcpWriteMs}, {@code tcpReadMs} added to the success message.</li>
+ *   <li><strong>Consecutive-failure alarm (#4433)</strong> — a per-target count of
+ *       consecutive {@code CONNECT}-phase failures is tracked (durable across restarts
+ *       via a {@code tcpConsecutiveConnectFailures} device attribute) and, once it
+ *       reaches {@code alarmThreshold}, {@code alarm_action=RAISE} is added to the
+ *       message metadata; a subsequent success emits {@code alarm_action=CLEAR}. A
+ *       downstream rule chain acts on these to raise/clear a "SEMC Unreachable" alarm.</li>
  * </ul>
  *
  * Created by Kalaivanan S on 11-July-2025.
@@ -89,6 +106,12 @@ import lombok.extern.slf4j.Slf4j;
                 + "<li><code>tcpTarget</code> &ndash; host:port</li>"
                 + "<li><code>cmdId</code> &ndash; Command correlation identifier</li>"
                 + "</ul>"
+                + "<span><strong>Consecutive-Failure Alarm</strong></span>"
+                + "<ul>"
+                + "<li><code>alarmThreshold</code> &ndash; Number of consecutive <code>CONNECT</code>-phase failures to the same target before the message is flagged for an alarm. Default: <code>3</code>.</li>"
+                + "<li>On reaching the threshold, metadata carries <code>alarm_action=RAISE</code>; a subsequent success emits <code>alarm_action=CLEAR</code>. A downstream rule chain uses these to raise/clear an alarm.</li>"
+                + "<li>The running count is persisted on the device as the <code>tcpConsecutiveConnectFailures</code> server-scope attribute, so it survives node restarts.</li>"
+                + "</ul>"
                 + "<span><strong>TLS Configuration</strong> (when <code>tls</code> is enabled)</span>"
                 + "<ul>"
                 + "<li><code>caCertificateKey</code> &ndash; Templatized key resolving to a PEM CA certificate for server trust verification.</li>"
@@ -113,6 +136,20 @@ public class TbSendToTcpNode implements TbNode {
     private volatile TbTcpConnectionPool pool;
     private final ConcurrentMap<String, javax.net.ssl.SSLSocketFactory> sslSocketFactoryCache = new ConcurrentHashMap<>();
 
+    // Device attribute key backing the durable copy of the per-target consecutive
+    // CONNECT-failure count (see recordConnectFailure/recordConnectSuccess). Part of
+    // the #4433 "count / remember / alarm" fix.
+    private static final String FAILURE_COUNT_ATTRIBUTE_KEY = "tcpConsecutiveConnectFailures";
+    private static final long ATTRIBUTE_HYDRATE_TIMEOUT_MS = 2000;
+
+    // Fast in-memory cache of per-target (host:port) consecutive CONNECT-failure counts.
+    // This alone would lose all counts on every restart/crash (plain JVM memory) - it is
+    // backed by FAILURE_COUNT_ATTRIBUTE_KEY as the durable copy, hydrated once per target
+    // per node lifetime (see getOrHydrateCounter) so a restarted node picks up exactly
+    // where it left off instead of silently forgetting an already-raised alarm.
+    private final ConcurrentHashMap<String, AtomicInteger> consecutiveConnectFailures = new ConcurrentHashMap<>();
+    private int alarmThreshold;
+
     // Client factory to allow tests to inject mocks. Defaults to real client
     // constructor.
     public interface ClientFactory {
@@ -132,6 +169,7 @@ public class TbSendToTcpNode implements TbNode {
         tlsConfig = config.getTlsConfig();
         payloadType = config.getPayloadType() != null ? config.getPayloadType() : "TEXT";
         responseType = config.getResponseType() != null ? config.getResponseType() : "TEXT";
+        alarmThreshold = config.getAlarmThreshold() > 0 ? config.getAlarmThreshold() : 3;
 
         int maxIdleMs = config.getMaxIdleMs() > 0 ? config.getMaxIdleMs() : 120_000;
         pool = new TbTcpConnectionPool(
@@ -145,6 +183,7 @@ public class TbSendToTcpNode implements TbNode {
         if (pool != null) {
             pool.closeAll();
         }
+        consecutiveConnectFailures.clear();
     }
 
     @Override
@@ -290,6 +329,9 @@ public class TbSendToTcpNode implements TbNode {
                         if (timings[1] >= 0) successMeta.putValue("tcpWriteMs",   String.valueOf(timings[1]));
                         if (timings[2] >= 0) successMeta.putValue("tcpReadMs",    String.valueOf(timings[2]));
                     }
+                    // #4433: a full success resets the consecutive CONNECT-failure streak
+                    // and, if an alarm was plausibly raised, flags alarm_action=CLEAR.
+                    recordConnectSuccess(ctx, msg, finalTarget, successMeta);
 
                     TbMsg responseMsg;
                     try {
@@ -321,6 +363,11 @@ public class TbSendToTcpNode implements TbNode {
                     failMeta.putValue("tcpErrorClass",   te.getErrorClass());
                     failMeta.putValue("tcpErrorDetail",  te.getErrorDetail());
                     failMeta.putValue("tcpTarget",       te.getTarget() != null ? te.getTarget() : finalTarget);
+                    // #4433: only a CONNECT-phase failure counts toward "unreachable" —
+                    // a WRITE/READ failure means the connection itself succeeded.
+                    if ("CONNECT".equals(te.getPhase())) {
+                        recordConnectFailure(ctx, msg, finalTarget, failMeta);
+                    }
                     TbMsg failMsg;
                     try {
                         failMsg = msg.transform().metaData(failMeta).build();
@@ -358,6 +405,126 @@ public class TbSendToTcpNode implements TbNode {
         }
     });
 }
+
+    /**
+     * Fast in-memory lookup of the per-target counter, hydrating it from the durable
+     * device attribute exactly once per target per node lifetime if it isn't cached yet
+     * (i.e. this is the first message for this target since the node last started).
+     * Deliberately NOT computeIfAbsent(): hydration can block briefly on I/O, and
+     * blocking inside a ConcurrentHashMap compute callback is unsafe/discouraged - so the
+     * (rare, harmless-if-duplicated) hydrate call happens outside any map computation,
+     * with putIfAbsent resolving the harmless race if two threads hydrate the same target
+     * at once.
+     */
+    private AtomicInteger getOrHydrateCounter(TbContext ctx, TbMsg msg, String target) {
+        AtomicInteger cached = consecutiveConnectFailures.get(target);
+        if (cached != null) {
+            return cached;
+        }
+        int hydrated = hydrateFailureCount(ctx, msg);
+        AtomicInteger created = new AtomicInteger(hydrated);
+        AtomicInteger existing = consecutiveConnectFailures.putIfAbsent(target, created);
+        return existing != null ? existing : created;
+    }
+
+    /**
+     * One-time (per target, per node lifetime) read of the durable failure count from the
+     * device's SERVER_SCOPE attribute. Runs on the external-call executor, which already
+     * blocks for TCP I/O, so a short bounded block here (ATTRIBUTE_HYDRATE_TIMEOUT_MS) to
+     * read one attribute is consistent with what this thread already does - and it is only
+     * ever paid once per target after a (re)start, never on the normal cached path.
+     * Any failure here (service unavailable, timeout, no prior value) safely defaults to 0
+     * rather than blocking indefinitely or failing the actual downlink command over it.
+     */
+    private int hydrateFailureCount(TbContext ctx, TbMsg msg) {
+        try {
+            ListenableFuture<Optional<AttributeKvEntry>> future = ctx.getAttributesService()
+                    .find(ctx.getTenantId(), msg.getOriginator(), AttributeScope.SERVER_SCOPE, FAILURE_COUNT_ATTRIBUTE_KEY);
+            Optional<AttributeKvEntry> entry = future.get(ATTRIBUTE_HYDRATE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            return entry.flatMap(AttributeKvEntry::getLongValue).map(Long::intValue).orElse(0);
+        } catch (Exception e) {
+            log.warn("Could not hydrate consecutive-connect-failure count for {} - assuming 0: {}",
+                    msg.getOriginator(), e.getMessage());
+            return 0;
+        }
+    }
+
+    /**
+     * Write-through: persists the current count to the device's SERVER_SCOPE attribute in
+     * the background, never blocking the TCP command itself. If this fails or is never
+     * reached (e.g. a crash right after the in-memory increment), the durable copy is left
+     * one failure behind - a narrow, acceptable gap, and far better than losing the whole
+     * count on every restart the way a plain in-memory-only counter would.
+     */
+    private void persistFailureCountAsync(TbContext ctx, TbMsg msg, int count) {
+        try {
+            AttributeKvEntry entry = new BaseAttributeKvEntry(
+                    new LongDataEntry(FAILURE_COUNT_ATTRIBUTE_KEY, (long) count), System.currentTimeMillis());
+            ListenableFuture<AttributesSaveResult> future = ctx.getAttributesService()
+                    .save(ctx.getTenantId(), msg.getOriginator(), AttributeScope.SERVER_SCOPE, entry);
+            Futures.addCallback(future, new FutureCallback<AttributesSaveResult>() {
+                @Override
+                public void onSuccess(AttributesSaveResult result) {
+                    // Durable copy updated - nothing else to do.
+                }
+
+                @Override
+                public void onFailure(Throwable t) {
+                    log.warn("Failed to persist consecutive-connect-failure count ({}) for {}: {}",
+                            count, msg.getOriginator(), t.getMessage());
+                }
+            }, ctx.getDbCallbackExecutor());
+        } catch (Exception e) {
+            log.warn("Could not schedule persistence of consecutive-connect-failure count ({}) for {}: {}",
+                    count, msg.getOriginator(), e.getMessage());
+        }
+    }
+
+    /**
+     * Called on every CONNECT-phase failure only (a WRITE/READ-phase failure means the
+     * connection itself succeeded, so it neither increments nor resets this). Increments
+     * the per-target count, tags the message with the running count, and - the moment the
+     * count exactly reaches alarmThreshold - flags alarm_action=RAISE exactly once (not on
+     * every failure after that: incrementAndGet() hands each integer value to exactly one
+     * caller, so "== alarmThreshold" can never fire twice for the same threshold crossing)
+     * for a downstream rule chain's Create Alarm node to act on.
+     *
+     * @param metaData the metadata object that will actually flow downstream (the failure
+     *                  message's own copy) - mutated directly, not {@code msg.getMetaData()}.
+     */
+    private void recordConnectFailure(TbContext ctx, TbMsg msg, String target, TbMsgMetaData metaData) {
+        AtomicInteger counter = getOrHydrateCounter(ctx, msg, target);
+        int count = counter.incrementAndGet();
+        persistFailureCountAsync(ctx, msg, count);
+
+        if (metaData != null) {
+            metaData.putValue("consecutive_failures", String.valueOf(count));
+            if (count == alarmThreshold) {
+                metaData.putValue("alarm_action", "RAISE");
+            }
+        }
+    }
+
+    /**
+     * Called on every fully successful round-trip (CONNECT and WRITE/READ both
+     * succeeded). Resets the per-target count to 0. If the count had actually crossed
+     * alarmThreshold before this success (i.e. an alarm was plausibly raised), flags
+     * alarm_action=CLEAR for a downstream Clear Alarm node - a target that was already
+     * healthy succeeding never gets a spurious CLEAR.
+     *
+     * @param metaData the metadata object that will actually flow downstream (the success
+     *                  message's own copy) - mutated directly, not {@code msg.getMetaData()}.
+     */
+    private void recordConnectSuccess(TbContext ctx, TbMsg msg, String target, TbMsgMetaData metaData) {
+        AtomicInteger counter = getOrHydrateCounter(ctx, msg, target);
+        int previous = counter.getAndSet(0);
+        if (previous > 0) {
+            persistFailureCountAsync(ctx, msg, 0);
+        }
+        if (previous >= alarmThreshold && metaData != null) {
+            metaData.putValue("alarm_action", "CLEAR");
+        }
+    }
 
     // Helper: create SSLSocketFactory from PEM strings (CA, client cert, private
     // key)

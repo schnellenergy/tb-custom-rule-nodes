@@ -268,6 +268,7 @@
                 <configuration>
                     <descriptors>
                         <descriptor>src/assembly/rule-node.xml</descriptor>
+                        <descriptor>src/assembly/rule-node-rpc-closure.xml</descriptor>
                     </descriptors>
                 </configuration>
                 <executions>

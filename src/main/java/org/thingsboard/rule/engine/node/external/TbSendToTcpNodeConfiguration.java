@@ -1,11 +1,11 @@
 /**
- * Copyright © 2018-2025 The Thingsboard Authors
+ * Copyright 2018 ThingsBoard, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -97,6 +97,14 @@ public class TbSendToTcpNodeConfiguration implements NodeConfiguration<TbSendToT
     private String rpcTimeoutKey = "${rpcTimeoutMs}";
 
     /**
+     * Consecutive CONNECT-phase failures (to the same host:port) required before this
+     * node flags a message with alarm_action=RAISE. Cleared (alarm_action=CLEAR) on the
+     * next fully successful request. Default matches the "N configurable, default 3"
+     * requirement from the SEMC connection-refused ticket (#4433).
+     */
+    private int alarmThreshold = 3;
+
+    /**
      * TLS configuration (PEM or Keystore/Truststore, SNI, ALPN, etc).
      */
     private TlsConfig tlsConfig = new TlsConfig();
@@ -161,6 +169,7 @@ public class TbSendToTcpNodeConfiguration implements NodeConfiguration<TbSendToT
         config.setMaxIdleMs(120_000);
         config.setCmdIdKey("${cmdId}");
         config.setRpcTimeoutKey("${rpcTimeoutMs}");
+        config.setAlarmThreshold(3);
         return config;
     }
 }

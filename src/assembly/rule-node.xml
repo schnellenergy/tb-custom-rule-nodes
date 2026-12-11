@@ -29,6 +29,11 @@
             <useProjectArtifact>true</useProjectArtifact>
             <unpack>true</unpack>
             <scope>runtime</scope>
+            <unpackOptions>
+                <excludes>
+                    <exclude>org/thingsboard/rule/engine/node/rpcclosure/**</exclude>
+                </excludes>
+            </unpackOptions>
             <excludes>
 
             </excludes>
