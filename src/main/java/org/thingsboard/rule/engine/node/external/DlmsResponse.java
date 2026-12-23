@@ -15,9 +15,13 @@
  */
 package org.thingsboard.rule.engine.node.external;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+
+import java.util.List;
 
 /**
  * DTO (Data Transfer Object) for DLMS downlink response.
@@ -29,6 +33,17 @@ import lombok.NoArgsConstructor;
 @NoArgsConstructor
 @AllArgsConstructor
 public class DlmsResponse {
+
+    /**
+     * Five-argument constructor kept for existing callers. Rows default to null.
+     */
+    public DlmsResponse(boolean success, String responseCode, String data, String errorMessage, long durationMs) {
+        this.success = success;
+        this.responseCode = responseCode;
+        this.data = data;
+        this.errorMessage = errorMessage;
+        this.durationMs = durationMs;
+    }
 
     // ===== Success/Failure Status =====
     /** Operation success flag: true if meter responded successfully, false otherwise */
@@ -49,6 +64,13 @@ public class DlmsResponse {
     private long durationMs;
 
     /**
+     * Typed rows for READ-RANGE: each row is a list of cells, with numbers kept as numbers
+     * and dates as epoch milliseconds. Null for other actions.
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private List<List<Object>> rows;
+
+    /**
      * Helper method to check if operation succeeded
      */
     public boolean isSuccess() {
@@ -56,8 +78,10 @@ public class DlmsResponse {
     }
 
     /**
-     * Helper method to get data or error message
+     * Helper method to get data or error message.
+     * Ignored by JSON: it repeats "data", which doubled every message sent to the rule chain.
      */
+    @JsonIgnore
     public String getResult() {
         return success ? data : errorMessage;
     }

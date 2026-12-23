@@ -29,6 +29,7 @@ import java.math.BigInteger;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -144,43 +145,106 @@ public class DlmsExecutor {
     public DlmsResponse execute(DlmsRequest request) {
         long startTime = System.currentTimeMillis();
         DlmsResponse response = new DlmsResponse();
-        GXDLMSReader reader = null;
-        GXNet connection = null;
+        MeterSession session = null;
 
         try {
-            // Step 1: Validate request
-            if (request == null) {
-                throw new IllegalArgumentException("Request cannot be null");
-            }
-            if (request.getHost() == null || request.getHost().isEmpty()) {
-                throw new IllegalArgumentException("Host cannot be empty");
-            }
-            if (request.getPort() <= 0 || request.getPort() > 65535) {
-                throw new IllegalArgumentException("Invalid port: " + request.getPort());
+            // Step 1-7: validate, borrow a connection, log in to the meter
+            session = openSession(request);
+
+            // Step 8: Execute operation based on action type
+            String result = executeOperation(session.reader, session.dlmsClient, request, response);
+
+            // Step 9: Build success response
+            response.setSuccess(true);
+            response.setResponseCode("0");
+            response.setData(result);
+            response.setErrorMessage(null);
+
+            log.info("DLMS Success: {}:{} action={} duration={}ms",
+                request.getHost(), request.getPort(), request.getAction(),
+                System.currentTimeMillis() - startTime);
+
+        } catch (Exception e) {
+            response.setSuccess(false);
+            response.setResponseCode("ERROR");
+            response.setData(null);
+            response.setErrorMessage(e.getMessage());
+
+            log.error("DLMS Error: {}:{} action={} - {}",
+                request != null ? request.getHost() : "null",
+                request != null ? request.getPort() : 0,
+                request != null ? request.getAction() : "null",
+                e.getMessage(), e);
+
+            // If the operation failed, the connection is discarded (not reused)
+            if (session != null) {
+                session.markBroken();
             }
 
-            log.debug("DLMS Execute: {}:{} action={}", request.getHost(), request.getPort(), request.getAction());
-
-            // Step 2: Borrow TCP connection from pool (semaphore-based)
-            try {
-                connection = connectionPool.borrowConnection(request.getHost(), request.getPort());
-            } catch (java.util.concurrent.TimeoutException te) {
-                throw new Exception("Connection pool exhausted for " + request.getHost() + ":" + request.getPort() +
-                                  " - all slots in use");
+        } finally {
+            // Close the reader, then return the connection to the pool (or discard it)
+            if (session != null) {
+                session.close();
             }
+        }
 
+        response.setDurationMs(System.currentTimeMillis() - startTime);
+        return response;
+    }
+
+    /**
+     * Open a logged-in session to one meter: borrow a connection, read the invocation
+     * counter (unless the request supplies one), and complete the association (login).
+     *
+     * The caller must close the session. Several reads can run on the same session, so
+     * the login happens once for the whole job instead of once per read.
+     *
+     * @throws Exception if the request is invalid, the pool is busy, or the login fails.
+     *                   On failure the connection is discarded before the exception is thrown.
+     */
+    public MeterSession openSession(DlmsRequest request) throws Exception {
+        // Step 1: Validate request
+        if (request == null) {
+            throw new IllegalArgumentException("Request cannot be null");
+        }
+        if (request.getHost() == null || request.getHost().isEmpty()) {
+            throw new IllegalArgumentException("Host cannot be empty");
+        }
+        if (request.getPort() <= 0 || request.getPort() > 65535) {
+            throw new IllegalArgumentException("Invalid port: " + request.getPort());
+        }
+
+        log.debug("DLMS Execute: {}:{} action={}", request.getHost(), request.getPort(), request.getAction());
+
+        // Step 2: Borrow TCP connection from pool (semaphore-based)
+        GXNet connection;
+        try {
+            connection = connectionPool.borrowConnection(request.getHost(), request.getPort());
+        } catch (java.util.concurrent.TimeoutException te) {
+            throw new Exception("Connection pool exhausted for " + request.getHost() + ":" + request.getPort() +
+                              " - all slots in use");
+        }
+
+        GXDLMSReader reader = null;
+        try {
             // Step 3: Determine invocation counter - either explicitly supplied (skips
             // the unsecured meter probe entirely, for meters that don't handle it well)
-            // or read from the meter as usual (OBIS 0.0.43.1.0.255, unsecured).
+            // or read from the meter (default counter OBIS first, then the OBIS for the
+            // meter's own security setup index; unsecured through the public client).
             int nextCounter;
             if (request.getCounter() >= 0) {
                 nextCounter = request.getCounter();
                 log.debug("Using explicitly supplied invocation counter: {}", nextCounter);
             } else {
+                Integer securityIndex = request.getSecuritySetupIndex();
+                if (securityIndex != null && (securityIndex < 0 || securityIndex > MAX_SECURITY_INDEX)) {
+                    throw new IllegalArgumentException("Invalid security setup index: " + securityIndex
+                            + " (must be 0 to " + MAX_SECURITY_INDEX + ")");
+                }
                 GXDLMSSecureClient2 tempClient = new GXDLMSSecureClient2(true);
                 tempClient.setInterfaceType(InterfaceType.WRAPPER);
                 applyProtocolAddressing(tempClient, request);
-                int currentMeterCounter = readCounterFromMeter(tempClient, connection, request.getClientAddress());
+                int currentMeterCounter = readCounterFromMeter(tempClient, connection, securityIndex);
                 nextCounter = currentMeterCounter + 1;
                 log.debug("Meter counter: {}, Next counter: {}", currentMeterCounter, nextCounter);
             }
@@ -218,56 +282,81 @@ public class DlmsExecutor {
             // Step 7: Initialize connection (AARQ handshake, secured per the mode chosen above)
             reader.initializeConnection();
 
-            // Step 8: Execute operation based on action type
-            String result = executeOperation(reader, dlmsClient, request);
-
-            // Step 9: Build success response
-            response.setSuccess(true);
-            response.setResponseCode("0");
-            response.setData(result);
-            response.setErrorMessage(null);
-
-            log.info("DLMS Success: {}:{} action={} duration={}ms",
-                request.getHost(), request.getPort(), request.getAction(),
-                System.currentTimeMillis() - startTime);
+            return new MeterSession(request, connection, reader, dlmsClient);
 
         } catch (Exception e) {
-            response.setSuccess(false);
-            response.setResponseCode("ERROR");
-            response.setData(null);
-            response.setErrorMessage(e.getMessage());
-
-            log.error("DLMS Error: {}:{} action={} - {}",
-                request != null ? request.getHost() : "null",
-                request != null ? request.getPort() : 0,
-                request != null ? request.getAction() : "null",
-                e.getMessage(), e);
-
-            // If connection had error, discard it (don't reuse)
-            if (connection != null && request != null) {
-                connectionPool.discardConnection(connection, request.getHost(), request.getPort());
-                connection = null;
-            }
-
-        } finally {
-            // Close reader
+            // Login or counter read failed: close the reader and discard the connection
             if (reader != null) {
                 try {
                     reader.close();
-                } catch (Exception e) {
-                    log.warn("Error closing reader: {}", e.getMessage());
+                } catch (Exception closeError) {
+                    log.warn("Error closing reader: {}", closeError.getMessage());
                 }
             }
+            connectionPool.discardConnection(connection, request.getHost(), request.getPort());
+            throw e;
+        }
+    }
 
-            // Return connection to pool (so it can be reused)
-            if (connection != null) {
-                connectionPool.returnConnection(connection, request.getHost(), request.getPort());
-                connection = null;
+    /**
+     * A logged-in session to one meter. Read several windows on it, then close it.
+     * Not thread-safe: use it from one thread only (the per-meter busy check guarantees this).
+     */
+    final class MeterSession implements AutoCloseable {
+        private final DlmsRequest request;
+        private final GXNet connection;
+        private final GXDLMSReader reader;
+        private final GXDLMSSecureClient2 dlmsClient;
+        private boolean broken;
+
+        private MeterSession(DlmsRequest request, GXNet connection, GXDLMSReader reader,
+                             GXDLMSSecureClient2 dlmsClient) {
+            this.request = request;
+            this.connection = connection;
+            this.reader = reader;
+            this.dlmsClient = dlmsClient;
+        }
+
+        /**
+         * Read the rows of one profile between fromTs and toTs (epoch seconds) on this session.
+         * The Gurux client advances the invocation counter itself for each secured request,
+         * so consecutive reads on the same session do not need the counter set again.
+         */
+        public List<List<Object>> readRows(String obis, long fromTs, long toTs) throws Exception {
+            if (obis == null || obis.isEmpty()) {
+                throw new IllegalArgumentException("OBIS code required for READ-RANGE");
+            }
+            if (fromTs <= 0 || toTs <= 0 || toTs <= fromTs) {
+                throw new IllegalArgumentException("fromTs must be before toTs (epoch seconds)");
+            }
+            try {
+                Object[] rows = reader.readRange(obis, new Date(fromTs * 1000), new Date(toTs * 1000));
+                return toRowList(rows);
+            } catch (Exception e) {
+                broken = true;
+                throw e;
             }
         }
 
-        response.setDurationMs(System.currentTimeMillis() - startTime);
-        return response;
+        /** Mark the session as unusable; close() will then discard the connection instead of reusing it. */
+        public void markBroken() {
+            broken = true;
+        }
+
+        /** Close the reader, then return the connection to the pool, or discard it if the session broke. */
+        @Override
+        public void close() {
+            try {
+                reader.close();
+            } catch (Exception e) {
+                log.warn("Error closing reader: {}", e.getMessage());
+            }
+            if (broken) {
+                connectionPool.discardConnection(connection, request.getHost(), request.getPort());
+            } else {
+                connectionPool.returnConnection(connection, request.getHost(), request.getPort());
+            }
+        }
     }
 
     /**
@@ -279,7 +368,8 @@ public class DlmsExecutor {
      * @return Operation result as string
      * @throws Exception if operation fails
      */
-    private String executeOperation(GXDLMSReader reader, GXDLMSSecureClient2 dlmsClient, DlmsRequest request) throws Exception {
+    private String executeOperation(GXDLMSReader reader, GXDLMSSecureClient2 dlmsClient, DlmsRequest request,
+                                    DlmsResponse response) throws Exception {
         String action = request.getAction();
 
         if (action == null || action.isEmpty()) {
@@ -292,7 +382,7 @@ public class DlmsExecutor {
                     return executeRead(reader, dlmsClient, request);
 
                 case "READ-RANGE":
-                    return executeReadRange(reader, dlmsClient, request);
+                    return executeReadRange(reader, dlmsClient, request, response);
 
                 case "WRITE":
                     return executeWrite(reader, dlmsClient, request);
@@ -366,7 +456,8 @@ public class DlmsExecutor {
      *         read via plain READ already is (see convertToString)
      * @throws Exception if the range is invalid, or the read fails
      */
-    private String executeReadRange(GXDLMSReader reader, GXDLMSSecureClient2 dlmsClient, DlmsRequest request) throws Exception {
+    private String executeReadRange(GXDLMSReader reader, GXDLMSSecureClient2 dlmsClient, DlmsRequest request,
+                                    DlmsResponse response) throws Exception {
         if (request.getObis() == null || request.getObis().isEmpty()) {
             throw new IllegalArgumentException("OBIS code required for READ-RANGE");
         }
@@ -386,6 +477,7 @@ public class DlmsExecutor {
             Date to = new Date(request.getToTs() * 1000);
 
             Object[] rows = reader.readRange(request.getObis(), from, to);
+            response.setRows(toRowList(rows));
             String result = convertToString(rows);
             log.info("READ-RANGE success: OBIS {} returned {} row(s) (encrypted+GMAC verified)",
                     request.getObis(), rows == null ? 0 : rows.length);
@@ -892,6 +984,44 @@ public class DlmsExecutor {
         return String.valueOf(corrected.getTimeInMillis());
     }
 
+    /**
+     * Converts the rows of a range read into typed lists, so they can be sent as JSON
+     * arrays instead of one bracketed text string. Numbers stay numbers, dates become
+     * epoch milliseconds (same values as the text form).
+     */
+    private List<List<Object>> toRowList(Object[] rows) {
+        List<List<Object>> out = new java.util.ArrayList<>();
+        if (rows == null) {
+            return out;
+        }
+        for (Object row : rows) {
+            Object[] cells = row instanceof Object[] ? (Object[]) row
+                : row instanceof java.util.List ? ((java.util.List<?>) row).toArray()
+                : new Object[]{row};
+            List<Object> cellList = new java.util.ArrayList<>(cells.length);
+            for (Object cell : cells) {
+                cellList.add(toJsonValue(cell));
+            }
+            out.add(cellList);
+        }
+        return out;
+    }
+
+    private Object toJsonValue(Object value) {
+        if (value == null || value instanceof Number || value instanceof Boolean || value instanceof String) {
+            return value;
+        }
+        if (value instanceof GXDateTime) {
+            return Long.parseLong(convertDateTimeToEpochMillis((GXDateTime) value));
+        }
+        if (value instanceof java.util.Date) {
+            return ((java.util.Date) value).getTime();
+        }
+        // Byte arrays (serials, hex identifiers), bit strings and nested structures keep
+        // their existing text form.
+        return convertToString(value);
+    }
+
     private String convertIterableToString(java.util.List<?> items) {
         StringBuilder sb = new StringBuilder("[");
         for (int i = 0; i < items.size(); i++) {
@@ -1020,38 +1150,61 @@ public class DlmsExecutor {
      */
     private static final int PUBLIC_CLIENT_ADDRESS = 16;
 
+    /** Security setup index (E) of this organisation's meters: counter OBIS 0.0.43.1.3.255. */
+    private static final int DEFAULT_SECURITY_INDEX = 3;
+
+    /** Valid range for a security setup index (the E group of an OBIS code is one byte). */
+    private static final int MAX_SECURITY_INDEX = 255;
+
     /**
-     * Read the invocation counter from the meter (OBIS 0.0.43.1.0.255), unsecured.
-     * Tries the DLMS "Public Client" address (16) first - the standard, dedicated
-     * address many meters reserve for exactly this kind of unauthenticated read -
-     * then falls back to the real client address (still unsecured) if that fails.
-     * Falls back to counter=0 if neither works (meter will reject if its actual
-     * counter is higher - this is a last resort, not a safe guess).
+     * Counter OBIS for a security setup index: 0.0.43.1.E.255.
+     */
+    private static String counterObis(int securityIndex) {
+        return "0.0.43.1." + securityIndex + ".255";
+    }
+
+    /**
+     * Read the invocation counter from the meter, unsecured, through the DLMS
+     * "Public Client" address (16) only. Client 48 is always rejected for an
+     * unsecured read, so it is not tried; it stays the client for the secured login.
+     *
+     * Order:
+     *  1. The default counter OBIS (security index 3).
+     *  2. If that cannot be read and the meter has a different security index
+     *     (from its server attribute), the counter OBIS built from that index.
+     *  3. If neither can be read, the job stops with a clear error. The login is
+     *     never attempted with a guessed counter of 0.
      *
      * @param client GXDLMSSecureClient2 to use for the probe
      * @param connection TCP connection to meter (reset between attempts)
-     * @param realClientAddress the client address the real secured session will use
-     *        (0 if not explicitly configured), tried as a second attempt
-     * @return Current invocation counter value from meter (0 if both attempts fail)
+     * @param securityIndex the meter's own security setup index, or null if unknown
+     * @return the invocation counter currently held by the meter
+     * @throws IllegalStateException if the counter cannot be read at any OBIS
      */
-    private int readCounterFromMeter(GXDLMSSecureClient2 client, IGXMedia connection, int realClientAddress) {
-        log.info("Reading invocation counter from meter (OBIS 0.0.43.1.0.255 unsecured)");
+    private int readCounterFromMeter(GXDLMSSecureClient2 client, IGXMedia connection, Integer securityIndex) {
+        String defaultObis = counterObis(DEFAULT_SECURITY_INDEX);
+        log.info("Reading invocation counter from meter (OBIS {} unsecured)", defaultObis);
 
-        Integer counter = tryReadCounterUnsecured(client, connection, PUBLIC_CLIENT_ADDRESS);
+        Integer counter = readCounterUsingPublicClient(client, connection, defaultObis);
         if (counter != null) {
             return counter;
         }
 
-        if (realClientAddress > 0 && realClientAddress != PUBLIC_CLIENT_ADDRESS) {
-            counter = tryReadCounterUnsecured(client, connection, realClientAddress);
-            if (counter != null) {
-                return counter;
-            }
+        if (securityIndex == null || securityIndex == DEFAULT_SECURITY_INDEX) {
+            throw new IllegalStateException("Invocation counter could not be read at " + defaultObis
+                    + " and no different security setup index is set for this meter");
         }
 
-        log.warn("Could not read invocation counter via client {} or {} - falling back to counter=0 " +
-                "(meter will reject if its actual counter is higher)", PUBLIC_CLIENT_ADDRESS, realClientAddress);
-        return 0;
+        String indexObis = counterObis(securityIndex);
+        log.info("Default counter not readable - trying the meter's security index {} (OBIS {})",
+                securityIndex, indexObis);
+        counter = readCounterUsingPublicClient(client, connection, indexObis);
+        if (counter != null) {
+            return counter;
+        }
+
+        throw new IllegalStateException("Invocation counter could not be read at " + defaultObis
+                + " or " + indexObis);
     }
 
     /**
@@ -1062,7 +1215,8 @@ public class DlmsExecutor {
      *
      * @return the counter value, or null if this attempt failed
      */
-    private Integer tryReadCounterUnsecured(GXDLMSSecureClient2 client, IGXMedia connection, int clientAddress) {
+    private Integer readCounterUsingPublicClient(GXDLMSSecureClient2 client, IGXMedia connection, String counterObis) {
+        int clientAddress = PUBLIC_CLIENT_ADDRESS;
         try {
             client.setClientAddress(clientAddress);
             // Set to NO_SECURITY for the counter read - this happens BEFORE the real
@@ -1074,13 +1228,13 @@ public class DlmsExecutor {
             counterReader.initializeConnection();
             // Invocation counter is conventionally a plain Data object (class 1),
             // attribute 2 holds its value.
-            Object counterValue = counterReader.read("0.0.43.1.0.255", 1, 2);
+            Object counterValue = counterReader.read(counterObis, 1, 2);
 
             int result = parseCounterValue(counterValue);
-            log.info("✅ Counter read SUCCESS via client address {}: {}", clientAddress, result);
+            log.info("✅ Counter read SUCCESS via client address {} from {}: {}", clientAddress, counterObis, result);
             return result;
         } catch (Exception e) {
-            log.warn("Counter read via client address {} failed: {}", clientAddress, e.getMessage());
+            log.warn("Counter read of {} via client address {} failed: {}", counterObis, clientAddress, e.getMessage());
             return null;
         } finally {
             try {

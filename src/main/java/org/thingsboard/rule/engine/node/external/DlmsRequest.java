@@ -61,6 +61,20 @@ public class DlmsRequest {
     private long fromTs;
     private long toTs;
 
+    /**
+     * Meter phase type for block load expected-row estimates: "1PH" (one row per hour)
+     * or "3PH" (two rows per hour). Null is treated as 3PH. Only used for READ-RANGE on
+     * block load; it does not change what is read from the meter.
+     */
+    private String phase;
+
+    /**
+     * Security setup index (E) of this meter, from its server attribute. Used to build the
+     * invocation counter OBIS 0.0.43.1.E.255 when the default (E = 3) counter cannot be read.
+     * Null means only the default is tried.
+     */
+    private Integer securitySetupIndex;
+
     /** Value to write (for WRITE, SET-CLOCK, ACTION operations) */
     private String value;
 

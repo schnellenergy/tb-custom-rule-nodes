@@ -92,7 +92,21 @@ public class DlmsExecutorTest {
         // Every GXDLMSReader created inside DlmsExecutor becomes a mock: initializeConnection()
         // is a no-op "success", read()/method() return null, write() is a no-op "success" -
         // unless readerCustomizer (above) is set to stub something more specific.
-        readerConstruction = mockConstruction(GXDLMSReader.class, (mock, context) -> readerCustomizer.accept(mock));
+        // The default counter OBIS is readable by default (so tests that don't care about the
+        // counter proceed to the real operation); readerCustomizer can override or break it.
+        readerConstruction = mockConstruction(GXDLMSReader.class, (mock, context) -> {
+            stubDefaultCounter(mock);
+            readerCustomizer.accept(mock);
+        });
+    }
+
+    /** Makes the default counter OBIS (security index 3) readable with value 10. */
+    private static void stubDefaultCounter(GXDLMSReader reader) {
+        try {
+            when(reader.read(eq("0.0.43.1.3.255"), eq(1), eq(2))).thenReturn(10);
+        } catch (Exception ignored) {
+            // read() declares a checked exception; stubbing a mock never throws
+        }
     }
 
     @AfterEach
@@ -652,6 +666,7 @@ public class DlmsExecutorTest {
         readerCustomizer = r -> {
             try {
                 when(r.read(anyString(), anyInt(), anyInt())).thenReturn(fakeOperatingModeStructure());
+                stubDefaultCounter(r); // keep the counter OBIS readable after the catch-all stub
             } catch (Exception ignored) {
             }
         };
@@ -679,6 +694,7 @@ public class DlmsExecutorTest {
         readerCustomizer = r -> {
             try {
                 when(r.read(anyString(), anyInt(), anyInt())).thenReturn(fakeOperatingModeStructure());
+                stubDefaultCounter(r); // keep the counter OBIS readable after the catch-all stub
             } catch (Exception ignored) {
             }
         };
@@ -705,6 +721,7 @@ public class DlmsExecutorTest {
         readerCustomizer = r -> {
             try {
                 when(r.read(anyString(), anyInt(), anyInt())).thenReturn(fakeOperatingModeStructure());
+                stubDefaultCounter(r); // keep the counter OBIS readable after the catch-all stub
             } catch (Exception ignored) {
             }
         };
@@ -726,6 +743,7 @@ public class DlmsExecutorTest {
         readerCustomizer = r -> {
             try {
                 when(r.read(anyString(), anyInt(), anyInt())).thenReturn(fakeOperatingModeStructure());
+                stubDefaultCounter(r); // keep the counter OBIS readable after the catch-all stub
             } catch (Exception ignored) {
             }
         };
@@ -752,6 +770,7 @@ public class DlmsExecutorTest {
         readerCustomizer = r -> {
             try {
                 when(r.read(anyString(), anyInt(), anyInt())).thenReturn("not-a-structure");
+                stubDefaultCounter(r); // keep the counter OBIS readable after the catch-all stub
             } catch (Exception ignored) {
             }
         };
@@ -1216,7 +1235,7 @@ public class DlmsExecutorTest {
     void testExecute_CounterProbeSucceeds_UsesMeterCounterPlusOne() throws Exception {
         readerCustomizer = r -> {
             try {
-                when(r.read(eq("0.0.43.1.0.255"), eq(1), eq(2))).thenReturn(10);
+                when(r.read(eq("0.0.43.1.3.255"), eq(1), eq(2))).thenReturn(10);
             } catch (Exception ignored) {
             }
         };
@@ -1231,7 +1250,7 @@ public class DlmsExecutorTest {
     void testExecute_CounterProbeReturnsFourByteArray_ParsedAsBigEndian() throws Exception {
         readerCustomizer = r -> {
             try {
-                when(r.read(eq("0.0.43.1.0.255"), eq(1), eq(2))).thenReturn(new byte[]{0x00, 0x00, 0x00, 0x0A});
+                when(r.read(eq("0.0.43.1.3.255"), eq(1), eq(2))).thenReturn(new byte[]{0x00, 0x00, 0x00, 0x0A});
             } catch (Exception ignored) {
             }
         };
@@ -1245,7 +1264,7 @@ public class DlmsExecutorTest {
     void testExecute_CounterProbeReturnsTwoByteArray_Parsed() throws Exception {
         readerCustomizer = r -> {
             try {
-                when(r.read(eq("0.0.43.1.0.255"), eq(1), eq(2))).thenReturn(new byte[]{0x00, 0x0A});
+                when(r.read(eq("0.0.43.1.3.255"), eq(1), eq(2))).thenReturn(new byte[]{0x00, 0x0A});
             } catch (Exception ignored) {
             }
         };
@@ -1259,7 +1278,7 @@ public class DlmsExecutorTest {
     void testExecute_CounterProbeReturnsOneByteArray_Parsed() throws Exception {
         readerCustomizer = r -> {
             try {
-                when(r.read(eq("0.0.43.1.0.255"), eq(1), eq(2))).thenReturn(new byte[]{0x0A});
+                when(r.read(eq("0.0.43.1.3.255"), eq(1), eq(2))).thenReturn(new byte[]{0x0A});
             } catch (Exception ignored) {
             }
         };
@@ -1269,35 +1288,128 @@ public class DlmsExecutorTest {
         assertTrue(response.isSuccess(), "Should succeed: " + response.getErrorMessage());
     }
 
+    /** Makes the default counter OBIS (security index 3) unreadable: the meter denies the read. */
+    private static void denyDefaultCounter(GXDLMSReader reader) {
+        try {
+            doThrow(new Exception("Meter returned error code: 3"))
+                    .when(reader).read(eq("0.0.43.1.3.255"), eq(1), eq(2));
+        } catch (Exception ignored) {
+            // stubbing a mock never throws
+        }
+    }
+
     @Test
-    void testExecute_FirstCounterProbeFails_SecondAddressSucceeds() throws Exception {
-        AtomicInteger readerCount = new AtomicInteger(0);
+    void testExecute_DefaultCounterFails_SecurityIndexObisSucceeds() throws Exception {
         readerCustomizer = r -> {
+            denyDefaultCounter(r);
             try {
-                int n = readerCount.incrementAndGet();
-                if (n == 1) {
-                    when(r.read(anyString(), anyInt(), anyInt())).thenThrow(new Exception("public client not supported"));
-                } else if (n == 2) {
-                    when(r.read(anyString(), anyInt(), anyInt())).thenReturn(5);
-                }
+                when(r.read(eq("0.0.43.1.0.255"), eq(1), eq(2))).thenReturn(5);
             } catch (Exception ignored) {
             }
         };
         DlmsRequest request = validReadRequest();
-        request.setClientAddress(48); // used as the second probe attempt's address
+        request.setSecuritySetupIndex(0);
 
         DlmsResponse response = executor.execute(request);
 
         assertTrue(response.isSuccess(), "Should succeed: " + response.getErrorMessage());
-        // probe #1 (public client, fails) + probe #2 (real client address, succeeds) + main operation reader
+        // probe #1 (default OBIS, denied) + probe #2 (security-index OBIS, succeeds) + main operation reader
         assertEquals(3, readerConstruction.constructed().size());
     }
 
     @Test
-    void testExecute_CounterProbeConnectionResetFails_StillProceedsWithFallbackCounter() throws Exception {
+    void testExecute_DefaultCounterSucceeds_SecurityIndexNotUsed() throws Exception {
+        DlmsRequest request = validReadRequest();
+        request.setSecuritySetupIndex(0);
+
+        DlmsResponse response = executor.execute(request);
+
+        assertTrue(response.isSuccess(), "Should succeed: " + response.getErrorMessage());
+        // The default OBIS answered, so the security index is never consulted:
+        // one probe reader + one main operation reader.
+        assertEquals(2, readerConstruction.constructed().size());
+    }
+
+    @Test
+    void testExecute_DefaultCounterFails_NoSecurityIndex_FailsWithoutLogin() throws Exception {
+        readerCustomizer = DlmsExecutorTest::denyDefaultCounter;
+
+        DlmsResponse response = executor.execute(validReadRequest());
+
+        assertFalse(response.isSuccess(), "Must not proceed with a guessed counter");
+        assertTrue(response.getErrorMessage().contains("Invocation counter could not be read"),
+                "Unexpected message: " + response.getErrorMessage());
+        // Only the probe reader was created; the secured session was never opened.
+        assertEquals(1, readerConstruction.constructed().size());
+    }
+
+    @Test
+    void testExecute_SecurityIndexEqualsDefault_NotRetried() throws Exception {
+        readerCustomizer = DlmsExecutorTest::denyDefaultCounter;
+        DlmsRequest request = validReadRequest();
+        request.setSecuritySetupIndex(3);
+
+        DlmsResponse response = executor.execute(request);
+
+        assertFalse(response.isSuccess());
+        // Same OBIS as the default - retrying it would be pointless, so only one probe runs.
+        assertEquals(1, readerConstruction.constructed().size());
+    }
+
+    @Test
+    void testExecute_DefaultAndSecurityIndexCountersBothFail_FailsWithBothObisInMessage() throws Exception {
+        readerCustomizer = r -> {
+            denyDefaultCounter(r);
+            try {
+                doThrow(new Exception("Meter returned error code: 3"))
+                        .when(r).read(eq("0.0.43.1.0.255"), eq(1), eq(2));
+            } catch (Exception ignored) {
+            }
+        };
+        DlmsRequest request = validReadRequest();
+        request.setSecuritySetupIndex(0);
+
+        DlmsResponse response = executor.execute(request);
+
+        assertFalse(response.isSuccess());
+        assertTrue(response.getErrorMessage().contains("0.0.43.1.3.255")
+                && response.getErrorMessage().contains("0.0.43.1.0.255"),
+                "Message should name both OBIS codes: " + response.getErrorMessage());
+        // two probe readers, no main operation reader
+        assertEquals(2, readerConstruction.constructed().size());
+    }
+
+    @Test
+    void testExecute_InvalidSecurityIndex_Rejected() {
+        for (int invalid : new int[]{-1, 256, 1000}) {
+            DlmsRequest request = validReadRequest();
+            request.setSecuritySetupIndex(invalid);
+
+            DlmsResponse response = executor.execute(request);
+
+            assertFalse(response.isSuccess(), "Index " + invalid + " must be rejected");
+            assertTrue(response.getErrorMessage().contains("Invalid security setup index"),
+                    "Unexpected message: " + response.getErrorMessage());
+        }
+    }
+
+    @Test
+    void testExecute_ExplicitCounter_IgnoresSecurityIndex() {
+        DlmsRequest request = validReadRequest();
+        request.setCounter(42);
+        request.setSecuritySetupIndex(999); // would be invalid, but no probe runs with an explicit counter
+
+        DlmsResponse response = executor.execute(request);
+
+        assertTrue(response.isSuccess(), "Should succeed: " + response.getErrorMessage());
+        assertEquals(1, readerConstruction.constructed().size());
+    }
+
+    @Test
+    void testExecute_CounterProbeConnectionResetFails_StillProceedsWithMeterCounter() throws Exception {
         doThrow(new RuntimeException("reset failed")).when(mockConnection).close();
-        // read() defaults to null -> parseCounterValue throws -> probe fails ->
-        // the finally block tries to reset the connection -> that also throws -> caught & logged
+        // The default counter is readable; the finally block then tries to reset the
+        // connection, which also throws -> caught and logged, the job still proceeds.
 
         DlmsResponse response = executor.execute(validReadRequest());
 

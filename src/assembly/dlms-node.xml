@@ -26,14 +26,8 @@
     <fileSets>
         <fileSet>
             <directory>target/classes</directory>
+            <outputDirectory>/</outputDirectory>
             <includes>
-                <!-- TCP CLASSES -->
-                <include>org/thingsboard/rule/engine/node/external/TbSendToTcpNode.class</include>
-                <include>org/thingsboard/rule/engine/node/external/TbSendToTcpNode$*.class</include>
-                <include>org/thingsboard/rule/engine/node/external/TbTcpNodeConfiguration.class</include>
-                <include>org/thingsboard/rule/engine/node/external/TbTcpClient.class</include>
-                <include>org/thingsboard/rule/engine/node/external/TbTcpClient$*.class</include>
-
                 <!-- DLMS CLASSES -->
                 <include>org/thingsboard/rule/engine/node/external/TbDlmsDownlinkNode.class</include>
                 <include>org/thingsboard/rule/engine/node/external/TbDlmsDownlinkNode$*.class</include>
@@ -50,6 +44,9 @@
                 <include>org/thingsboard/rule/engine/node/external/GXDLMSReader$*.class</include>
                 <include>org/thingsboard/rule/engine/node/external/GXDLMSSecureClient2.class</include>
                 <include>org/thingsboard/rule/engine/node/external/GXDLMSSecureClient2$*.class</include>
+                <include>org/thingsboard/rule/engine/node/external/DlmsRangePlanner.class</include>
+                <include>org/thingsboard/rule/engine/node/external/GroupSetForSemc.class</include>
+                <include>org/thingsboard/rule/engine/node/external/GroupSetForSemc$*.class</include>
             </includes>
             <excludes>
                 <exclude>org/thingsboard/rule/engine/node/enrichment/*</exclude>
@@ -59,6 +56,7 @@
         </fileSet>
         <fileSet>
             <directory>src/main/resources</directory>
+            <outputDirectory>/</outputDirectory>
             <includes>
                 <include>public/static/rulenode/custom-nodes-config.js</include>
             </includes>

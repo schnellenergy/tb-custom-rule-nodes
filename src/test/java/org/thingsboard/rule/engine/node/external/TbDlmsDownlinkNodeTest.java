@@ -135,8 +135,9 @@ public class TbDlmsDownlinkNodeTest {
 
         node.onMsg(ctx, msg);
 
+        verify(ctx).ack(msg);
         ArgumentCaptor<TbMsg> outMsgCaptor = ArgumentCaptor.forClass(TbMsg.class);
-        verify(ctx, timeout(2000)).tellSuccess(outMsgCaptor.capture());
+        verify(ctx, timeout(2000)).enqueueForTellNext(outMsgCaptor.capture(), eq("Success"));
         verify(ctx, never()).tellFailure(any(), any());
         assertTrue(outMsgCaptor.getValue().getData().contains("\"success\":true"));
     }
@@ -201,7 +202,8 @@ public class TbDlmsDownlinkNodeTest {
 
         node.onMsg(ctx, msg);
 
-        verify(ctx, timeout(2000)).tellSuccess(any());
+        verify(ctx).ack(msg);
+        verify(ctx, timeout(2000)).enqueueForTellNext(any(), eq("Success"));
         verify(ctx, never()).tellFailure(any(), any());
     }
 
@@ -213,7 +215,8 @@ public class TbDlmsDownlinkNodeTest {
 
         node.onMsg(ctx, msg);
 
-        verify(ctx, timeout(2000)).tellSuccess(any());
+        verify(ctx).ack(msg);
+        verify(ctx, timeout(2000)).enqueueForTellNext(any(), eq("Success"));
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -238,7 +241,8 @@ public class TbDlmsDownlinkNodeTest {
 
             freshNode.onMsg(ctx, msg);
 
-            verify(ctx, timeout(2000)).tellFailure(eq(msg), any());
+            verify(ctx).ack(msg);
+            verify(ctx, timeout(2000)).enqueueForTellNext(any(), eq("Failure"));
             verify(ctx, never()).tellSuccess(any());
 
             freshNode.destroy();

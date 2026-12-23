@@ -110,6 +110,24 @@ public class TbDlmsDownlinkNodeConfiguration implements NodeConfiguration<TbDlms
      */
     private int totalTimeoutSeconds = 35;
 
+    // ===== Range Read (MR / block load) Configuration =====
+    /**
+     * Days per MR window. Each window is read from the meter separately and sent
+     * as one or more slices. Default: 15 days.
+     */
+    private int mrWindowDays = 15;
+
+    /**
+     * Hours per block load window. Default: 12 hours.
+     */
+    private int blockLoadWindowHours = 12;
+
+    /**
+     * Maximum size of one slice's rows, in bytes of JSON. Kept well under the
+     * rule chain's 100,000-byte script argument limit. Default: 20,000 bytes.
+     */
+    private int sliceMaxBytes = 20000;
+
     @Override
     public TbDlmsDownlinkNodeConfiguration defaultConfiguration() {
         TbDlmsDownlinkNodeConfiguration configuration = new TbDlmsDownlinkNodeConfiguration();
